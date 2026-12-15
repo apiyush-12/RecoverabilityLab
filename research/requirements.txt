@@ -1,0 +1,12 @@
+# The research runner reaches the research database, the research bucket and
+# the control plane API, and nothing else. It needs no FastAPI server and no
+# backup repository client.
+pydantic==2.10.4
+pydantic-settings==2.7.0
+boto3==1.35.90
+psycopg2-binary==2.9.10
+httpx==0.28.1
+sqlalchemy==2.0.36
+# Synthetic invoice documents are rendered with the demonstration
+# application's own PDF code, which needs ReportLab.
+reportlab==4.2.5

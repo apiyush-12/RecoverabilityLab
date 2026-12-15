@@ -1,0 +1,61 @@
+{
+  "identities": [
+    {
+      "name": "lab_dev",
+      "credentials": [
+        {
+          "accessKey": "__S3_ACCESS_KEY__",
+          "secretKey": "__S3_SECRET_KEY__"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    },
+    {
+      "name": "backup_repository",
+      "credentials": [
+        {
+          "accessKey": "__BACKUP_S3_ACCESS_KEY__",
+          "secretKey": "__BACKUP_S3_SECRET_KEY__"
+        }
+      ],
+      "actions": [
+        "Read:__DEMO_S3_BUCKET__",
+        "List:__DEMO_S3_BUCKET__",
+        "Read:__RESEARCH_S3_BUCKET__",
+        "List:__RESEARCH_S3_BUCKET__",
+        "Read:__BACKUP_S3_BUCKET__",
+        "Write:__BACKUP_S3_BUCKET__",
+        "List:__BACKUP_S3_BUCKET__",
+        "Tagging:__BACKUP_S3_BUCKET__"
+      ]
+    },
+    {
+      "name": "research_workload",
+      "credentials": [
+        {
+          "accessKey": "__RESEARCH_S3_ACCESS_KEY__",
+          "secretKey": "__RESEARCH_S3_SECRET_KEY__"
+        }
+      ],
+      "actions": [
+        "Read:__RESEARCH_S3_BUCKET__",
+        "Write:__RESEARCH_S3_BUCKET__",
+        "List:__RESEARCH_S3_BUCKET__",
+        "Tagging:__RESEARCH_S3_BUCKET__"
+      ]
+    },
+    {
+      "name": "verifier_reader",
+      "credentials": [
+        {
+          "accessKey": "__VERIFIER_S3_ACCESS_KEY__",
+          "secretKey": "__VERIFIER_S3_SECRET_KEY__"
+        }
+      ],
+      "actions": [
+        "Read:__BACKUP_S3_BUCKET__",
+        "List:__BACKUP_S3_BUCKET__"
+      ]
+    }
+  ]
+}

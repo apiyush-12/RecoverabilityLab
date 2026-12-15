@@ -1,0 +1,26 @@
+{
+  "config_version": 1,
+  "name": "smoke",
+  "seed": 42,
+  "scenario_count": 16,
+  "workload_group_count": 6,
+  "workload_profiles": ["SMALL", "MEDIUM"],
+  "scenario_distribution": {
+    "HEALTHY": 4,
+    "UNUSUAL_BUT_HEALTHY": 2,
+    "MISSING_REFERENCED_OBJECT": 3,
+    "CORRUPTED_BACKUP_ARTIFACT": 2,
+    "TEMPORAL_MISMATCH": 2,
+    "SCHEMA_INCOMPATIBILITY": 1,
+    "INVALID_PDF": 1,
+    "VERIFICATION_INFRASTRUCTURE_ERROR": 1
+  },
+  "max_concurrent_scenarios": 1,
+  "cleanup_policy": "AFTER_EACH_SCENARIO",
+  "limits": {
+    "max_scenarios": 20,
+    "max_storage_mb": 1024,
+    "max_duration_minutes": 120,
+    "scenario_timeout_seconds": 2400
+  }
+}

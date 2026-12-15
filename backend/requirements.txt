@@ -1,0 +1,17 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+alembic==1.14.0
+pydantic==2.10.4
+pydantic-settings==2.7.0
+boto3==1.35.90
+psycopg2-binary==2.9.10
+httpx==0.28.1
+# Phase 5: risk prediction. CPU-only, no GPU and no deep-learning runtime.
+numpy==2.2.1
+pandas==2.2.3
+scikit-learn==1.6.1
+# Pinned alongside scikit-learn: newer SciPy releases make the lbfgs
+# solver emit an OptimizeWarning about an unknown 'iprint' option.
+scipy==1.15.1
+joblib==1.4.2

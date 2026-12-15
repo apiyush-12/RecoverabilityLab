@@ -1,0 +1,8 @@
+# Normalise text files; keep files executed inside Linux containers as LF so
+# a Windows checkout cannot break them with CRLF line endings.
+* text=auto
+*.sh text eol=lf
+*.template text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.conf text eol=lf

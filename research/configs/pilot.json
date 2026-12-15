@@ -1,0 +1,26 @@
+{
+  "config_version": 1,
+  "name": "pilot",
+  "seed": 20260101,
+  "scenario_count": 120,
+  "workload_group_count": 30,
+  "workload_profiles": ["SMALL", "MEDIUM", "LARGE"],
+  "scenario_distribution": {
+    "HEALTHY": 30,
+    "UNUSUAL_BUT_HEALTHY": 12,
+    "MISSING_REFERENCED_OBJECT": 18,
+    "CORRUPTED_BACKUP_ARTIFACT": 14,
+    "TEMPORAL_MISMATCH": 14,
+    "SCHEMA_INCOMPATIBILITY": 10,
+    "INVALID_PDF": 14,
+    "VERIFICATION_INFRASTRUCTURE_ERROR": 8
+  },
+  "max_concurrent_scenarios": 1,
+  "cleanup_policy": "AFTER_EACH_SCENARIO",
+  "limits": {
+    "max_scenarios": 200,
+    "max_storage_mb": 8192,
+    "max_duration_minutes": 720,
+    "scenario_timeout_seconds": 2400
+  }
+}

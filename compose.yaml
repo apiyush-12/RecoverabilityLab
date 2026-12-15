@@ -1,0 +1,545 @@
+# RecoverabilityLab - local development stack.
+# All services are bound to loopback only; this stack is for a trusted
+# development machine and uses development-only credentials from .env.
+#
+# Two networks, and the split is a security boundary rather than tidiness:
+#
+#   rlab           production-shaped services: the demo company application,
+#                  its PostgreSQL and object storage, and the control plane.
+#   rlab-recovery  the isolated recovery environment. Its PostgreSQL and
+#                  object storage sit on this network only, so nothing on
+#                  rlab can reach them and nothing restored there can reach
+#                  production.
+#
+# The verification worker is the one service on both, and it is deliberately
+# the least privileged: no production database credentials, read-only access
+# to the backup repository, and write access only inside the recovery
+# environment. No service mounts the Docker socket or runs privileged.
+#
+# Phase 4 adds three services behind the optional `research` profile:
+# research-postgres, research_app and research-runner. None of them starts
+# unless the profile is requested, so the ordinary application runs exactly
+# as before. The research runner is the second credential-isolated service
+# in the stack: it can reach the research database, the research bucket and
+# the control plane API, and nothing else.
+#
+#   docker compose up -d --build                      ordinary application
+#   docker compose --profile research up -d --build   plus the research stack
+
+name: recoverabilitylab
+
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    container_name: rlab-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks: [rlab]
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.80
+    container_name: rlab-seaweedfs
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/templates/entrypoint.sh"]
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      BACKUP_S3_ACCESS_KEY: ${BACKUP_S3_ACCESS_KEY}
+      BACKUP_S3_SECRET_KEY: ${BACKUP_S3_SECRET_KEY}
+      # Read-only identity used by the verification worker.
+      VERIFIER_S3_ACCESS_KEY: ${VERIFIER_S3_ACCESS_KEY}
+      VERIFIER_S3_SECRET_KEY: ${VERIFIER_S3_SECRET_KEY}
+      # Scoped identity for the research workload. Read, write and list on
+      # the research bucket only; no access to the company bucket or the
+      # backup repository.
+      RESEARCH_S3_ACCESS_KEY: ${RESEARCH_S3_ACCESS_KEY}
+      RESEARCH_S3_SECRET_KEY: ${RESEARCH_S3_SECRET_KEY}
+      RESEARCH_S3_BUCKET: ${RESEARCH_S3_BUCKET:-research-invoices}
+      DEMO_S3_BUCKET: ${DEMO_S3_BUCKET:-company-invoices}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-recoverability-backups}
+    ports:
+      - "127.0.0.1:${SEAWEEDFS_S3_HOST_PORT:-8333}:8333"
+    volumes:
+      - ./infra/seaweedfs:/templates:ro
+      - seaweedfs_data:/data
+    networks: [rlab]
+
+  storage-init:
+    build:
+      context: ./infra
+      dockerfile: Dockerfile.storage-init
+    container_name: rlab-storage-init
+    restart: "no"
+    environment:
+      S3_ENDPOINT_URL: http://seaweedfs:8333
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      DEMO_S3_BUCKET: ${DEMO_S3_BUCKET:-company-invoices}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-recoverability-backups}
+      # Created with the admin identity, because the scoped research
+      # identity can use the bucket but cannot create it.
+      RESEARCH_S3_BUCKET: ${RESEARCH_S3_BUCKET:-research-invoices}
+      STORAGE_INIT_TIMEOUT: ${STORAGE_INIT_TIMEOUT:-120}
+    depends_on:
+      seaweedfs:
+        condition: service_started
+    networks: [rlab]
+
+  demo_app:
+    build:
+      context: ./demo_app
+      dockerfile: Dockerfile
+    container_name: rlab-demo-app
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      S3_ENDPOINT_URL: http://seaweedfs:8333
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${DEMO_S3_BUCKET:-company-invoices}
+      LOG_LEVEL: ${DEMO_APP_LOG_LEVEL:-INFO}
+      SEED_ON_STARTUP: ${DEMO_APP_SEED_ON_STARTUP:-true}
+      # Shared token for the backup-coordination write pause. Never reaches
+      # the browser.
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+    ports:
+      - "127.0.0.1:${DEMO_APP_HOST_PORT:-8001}:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks: [rlab]
+
+  backend:
+    build:
+      # The repository root, so the image can include shared/ alongside the
+      # service. See backend/Dockerfile.
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: rlab-backend
+    restart: unless-stopped
+    environment:
+      CONTROL_PLANE_DATABASE_URL: ${CONTROL_PLANE_DATABASE_URL:-sqlite:////var/lib/recoverabilitylab/control_plane.db}
+      LOG_LEVEL: ${CONTROL_PLANE_LOG_LEVEL:-INFO}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      DEMO_POSTGRES_HOST: postgres
+      DEMO_POSTGRES_PORT: 5432
+      DEMO_POSTGRES_DB: ${POSTGRES_DB}
+      DEMO_POSTGRES_USER: ${POSTGRES_USER}
+      DEMO_POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DEMO_S3_ENDPOINT_URL: http://seaweedfs:8333
+      DEMO_S3_REGION: ${S3_REGION:-us-east-1}
+      DEMO_S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      DEMO_S3_SECRET_KEY: ${S3_SECRET_KEY}
+      DEMO_S3_BUCKET: ${DEMO_S3_BUCKET:-company-invoices}
+      DEMO_APP_BASE_URL: http://demo_app:8001
+      DEMO_APP_INTERNAL_TOKEN: ${INTERNAL_API_TOKEN}
+      # Backup repository: a dedicated bucket with its own scoped credentials
+      BACKUP_S3_ENDPOINT_URL: http://seaweedfs:8333
+      BACKUP_S3_REGION: ${S3_REGION:-us-east-1}
+      BACKUP_S3_ACCESS_KEY: ${BACKUP_S3_ACCESS_KEY}
+      BACKUP_S3_SECRET_KEY: ${BACKUP_S3_SECRET_KEY}
+      BACKUP_REPOSITORY_BUCKET: ${BACKUP_S3_BUCKET:-recoverability-backups}
+      # Backup engine
+      PG_DUMP_PATH: ${PG_DUMP_PATH:-pg_dump}
+      PG_DUMP_TIMEOUT_SECONDS: ${PG_DUMP_TIMEOUT_SECONDS:-1800}
+      BACKUP_WORK_DIR: /var/lib/recoverabilitylab/work
+      # Coordinated write pause
+      WRITE_PAUSE_LEASE_SECONDS: ${WRITE_PAUSE_LEASE_SECONDS:-900}
+      WRITE_PAUSE_DRAIN_TIMEOUT_SECONDS: ${WRITE_PAUSE_DRAIN_TIMEOUT_SECONDS:-30}
+      # Worker and scheduler
+      BACKUP_WORKER_ENABLED: ${BACKUP_WORKER_ENABLED:-true}
+      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
+      SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-30}
+      # Recovery verification. The control plane only dispatches to the
+      # worker and records results, so it holds no recovery credentials.
+      VERIFIER_BASE_URL: http://verifier:8002
+      VERIFIER_INTERNAL_TOKEN: ${VERIFIER_INTERNAL_TOKEN}
+      VERIFICATION_ENABLED: ${VERIFICATION_ENABLED:-true}
+      VERIFICATION_TIMEOUT_SECONDS: ${VERIFICATION_TIMEOUT_SECONDS:-1800}
+      VERIFIER_POLL_SECONDS: ${VERIFIER_POLL_SECONDS:-2}
+      # Research dataset generation. Disabled by default: with
+      # RESEARCH_MODE_ENABLED unset or false every research endpoint refuses,
+      # the research connection references are not offered for registration,
+      # and no synthetic workload can be created.
+      RESEARCH_MODE_ENABLED: ${RESEARCH_MODE_ENABLED:-false}
+      RESEARCH_INTERNAL_TOKEN: ${RESEARCH_INTERNAL_TOKEN:-}
+      RESEARCH_POSTGRES_HOST: research-postgres
+      RESEARCH_POSTGRES_PORT: 5432
+      RESEARCH_POSTGRES_DB: ${RESEARCH_POSTGRES_DB:-researchdb}
+      RESEARCH_POSTGRES_USER: ${RESEARCH_POSTGRES_USER:-research_app}
+      RESEARCH_POSTGRES_PASSWORD: ${RESEARCH_POSTGRES_PASSWORD:-}
+      RESEARCH_S3_ENDPOINT_URL: http://seaweedfs:8333
+      RESEARCH_S3_REGION: ${S3_REGION:-us-east-1}
+      RESEARCH_S3_ACCESS_KEY: ${RESEARCH_S3_ACCESS_KEY:-}
+      RESEARCH_S3_SECRET_KEY: ${RESEARCH_S3_SECRET_KEY:-}
+      RESEARCH_S3_BUCKET: ${RESEARCH_S3_BUCKET:-research-invoices}
+      RESEARCH_APP_BASE_URL: http://research_app:8001
+      RESEARCH_APP_INTERNAL_TOKEN: ${RESEARCH_INTERNAL_APP_TOKEN:-}
+      RESEARCH_DATA_DIR: /var/lib/recoverabilitylab/research
+      RESEARCH_MAX_SCENARIOS_PER_RUN: ${RESEARCH_MAX_SCENARIOS_PER_RUN:-1000}
+      RESEARCH_MAX_STORAGE_MB: ${RESEARCH_MAX_STORAGE_MB:-20480}
+      RESEARCH_MAX_DURATION_MINUTES: ${RESEARCH_MAX_DURATION_MINUTES:-1440}
+      # Risk prediction. Mounting the model volume is not the same as
+      # having a model: with no activated model every prediction reports
+      # MODEL_UNAVAILABLE rather than returning a number.
+      ML_ENABLED: ${ML_ENABLED:-true}
+      ML_MODELS_DIR: /var/lib/recoverabilitylab/models
+      ML_RISK_THRESHOLD_MEDIUM: ${ML_RISK_THRESHOLD_MEDIUM:-0.30}
+      ML_RISK_THRESHOLD_HIGH: ${ML_RISK_THRESHOLD_HIGH:-0.60}
+      ML_RISK_THRESHOLD_CRITICAL: ${ML_RISK_THRESHOLD_CRITICAL:-0.85}
+      ML_MIN_TRAINING_ROWS: ${ML_MIN_TRAINING_ROWS:-40}
+      ML_MIN_TRAINING_GROUPS: ${ML_MIN_TRAINING_GROUPS:-6}
+      ML_MIN_POSITIVE_ROWS: ${ML_MIN_POSITIVE_ROWS:-8}
+      ML_UNCERTAINTY_ENSEMBLE_SIZE: ${ML_UNCERTAINTY_ENSEMBLE_SIZE:-7}
+      ML_MAX_BATCH_SIZE: ${ML_MAX_BATCH_SIZE:-200}
+      # Verification scheduling. The scheduler thread runs inside the backend,
+      # dispatching through the existing verification worker. AUTOMATIC
+      # execution stays off unless explicitly allowed here.
+      VERIFICATION_SCHEDULER_ENABLED: ${VERIFICATION_SCHEDULER_ENABLED:-true}
+      VERIFICATION_SCHEDULER_POLL_SECONDS: ${VERIFICATION_SCHEDULER_POLL_SECONDS:-15}
+      SCHEDULING_AUTOMATIC_EXECUTION_ALLOWED: ${SCHEDULING_AUTOMATIC_EXECUTION_ALLOWED:-false}
+      SCHEDULING_DEFAULT_COST_SECONDS: ${SCHEDULING_DEFAULT_COST_SECONDS:-600}
+      SCHEDULING_SETUP_OVERHEAD_SECONDS: ${SCHEDULING_SETUP_OVERHEAD_SECONDS:-120}
+      SCHEDULING_THROUGHPUT_BYTES_PER_SECOND: ${SCHEDULING_THROUGHPUT_BYTES_PER_SECOND:-20000000}
+      SCHEDULING_PER_OBJECT_SECONDS: ${SCHEDULING_PER_OBJECT_SECONDS:-0.25}
+      SCHEDULING_MIN_HISTORY_SAMPLES: ${SCHEDULING_MIN_HISTORY_SAMPLES:-3}
+      SCHEDULING_HISTORY_WINDOW: ${SCHEDULING_HISTORY_WINDOW:-20}
+      SCHEDULING_MAX_BUDGET_SECONDS: ${SCHEDULING_MAX_BUDGET_SECONDS:-86400}
+      SCHEDULING_MAX_TESTS_PER_PLAN: ${SCHEDULING_MAX_TESTS_PER_PLAN:-50}
+      SCHEDULING_MAX_CANDIDATES: ${SCHEDULING_MAX_CANDIDATES:-500}
+    ports:
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
+    volumes:
+      - control_plane_data:/var/lib/recoverabilitylab
+      # Temporary capture workspace, kept off the metadata volume so large
+      # transfers cannot fill the control plane database's disk.
+      - backup_work:/var/lib/recoverabilitylab/work
+      # Exported research datasets. A named volume so a dataset survives a
+      # rebuild, and separate from the control plane database so a large
+      # export cannot fill the metadata disk.
+      - research_data:/var/lib/recoverabilitylab/research
+      # Trained model artifacts. Separate from the dataset volume because a
+      # model outlives the dataset export it was fitted on, and because the
+      # loader will only read artifacts from under this one directory.
+      - ml_models:/var/lib/recoverabilitylab/models
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
+      demo_app:
+        condition: service_started
+      verifier:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/v1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks: [rlab]
+
+  # --- Isolated recovery environment ------------------------------------
+  # A separate PostgreSQL server with its own volume and its own credentials.
+  # Backups are restored here and nowhere else; the production instance above
+  # is never a restore target.
+  recovery-postgres:
+    image: postgres:16.6-alpine
+    container_name: rlab-recovery-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${RECOVERY_POSTGRES_ADMIN_USER:-recovery_admin}
+      POSTGRES_PASSWORD: ${RECOVERY_POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_DB: ${RECOVERY_POSTGRES_MAINTENANCE_DB:-postgres}
+      RECOVERY_RESTORE_PASSWORD: ${RECOVERY_POSTGRES_RESTORE_PASSWORD}
+      RECOVERY_APP_PASSWORD: ${RECOVERY_POSTGRES_APP_PASSWORD}
+    volumes:
+      - recovery_postgres_data:/var/lib/postgresql/data
+      - ./infra/recovery_postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    # No host port published. Nothing outside the recovery network needs to
+    # reach this server, including the developer's machine.
+    networks: [rlab-recovery]
+
+  # Object storage for restored files. A separate instance with a separate
+  # volume, so a restore can never write into the company's bucket.
+  recovery-seaweedfs:
+    image: chrislusf/seaweedfs:3.80
+    container_name: rlab-recovery-seaweedfs
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/templates/entrypoint.sh"]
+    environment:
+      RECOVERY_S3_ACCESS_KEY: ${RECOVERY_S3_ACCESS_KEY}
+      RECOVERY_S3_SECRET_KEY: ${RECOVERY_S3_SECRET_KEY}
+    volumes:
+      - ./infra/recovery_seaweedfs:/templates:ro
+      - recovery_seaweedfs_data:/data
+    networks: [rlab-recovery]
+
+  # The verification worker: restores backups into the recovery environment
+  # and validates them. It is the only service on both networks, and holds
+  # the narrowest credentials in the stack.
+  verifier:
+    build:
+      context: .
+      dockerfile: verifier/Dockerfile
+    container_name: rlab-verifier
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${VERIFIER_LOG_LEVEL:-INFO}
+      VERIFIER_INTERNAL_TOKEN: ${VERIFIER_INTERNAL_TOKEN}
+      # Backup repository, read and list only. These credentials belong to
+      # the verifier_reader identity, which cannot write to or delete from
+      # the repository and has no access to the company bucket at all.
+      BACKUP_S3_ENDPOINT_URL: http://seaweedfs:8333
+      BACKUP_S3_REGION: ${S3_REGION:-us-east-1}
+      VERIFIER_S3_ACCESS_KEY: ${VERIFIER_S3_ACCESS_KEY}
+      VERIFIER_S3_SECRET_KEY: ${VERIFIER_S3_SECRET_KEY}
+      BACKUP_REPOSITORY_BUCKET: ${BACKUP_S3_BUCKET:-recoverability-backups}
+      # Isolated recovery PostgreSQL, three roles with distinct privilege.
+      RECOVERY_POSTGRES_HOST: recovery-postgres
+      RECOVERY_POSTGRES_PORT: 5432
+      RECOVERY_POSTGRES_MAINTENANCE_DB: ${RECOVERY_POSTGRES_MAINTENANCE_DB:-postgres}
+      RECOVERY_ADMIN_USER: ${RECOVERY_POSTGRES_ADMIN_USER:-recovery_admin}
+      RECOVERY_ADMIN_PASSWORD: ${RECOVERY_POSTGRES_ADMIN_PASSWORD}
+      RECOVERY_RESTORE_USER: ${RECOVERY_POSTGRES_RESTORE_USER:-recovery_restore}
+      RECOVERY_RESTORE_PASSWORD: ${RECOVERY_POSTGRES_RESTORE_PASSWORD}
+      RECOVERY_APP_USER: ${RECOVERY_POSTGRES_APP_USER:-recovery_app}
+      RECOVERY_APP_PASSWORD: ${RECOVERY_POSTGRES_APP_PASSWORD}
+      # Isolated recovery object storage.
+      RECOVERY_S3_ENDPOINT_URL: http://recovery-seaweedfs:8333
+      RECOVERY_S3_REGION: ${S3_REGION:-us-east-1}
+      RECOVERY_S3_ACCESS_KEY: ${RECOVERY_S3_ACCESS_KEY}
+      RECOVERY_S3_SECRET_KEY: ${RECOVERY_S3_SECRET_KEY}
+      # Restoration tooling and limits.
+      PG_RESTORE_PATH: ${PG_RESTORE_PATH:-pg_restore}
+      PG_RESTORE_TIMEOUT_SECONDS: ${PG_RESTORE_TIMEOUT_SECONDS:-1800}
+      VERIFICATION_TIMEOUT_SECONDS: ${VERIFICATION_TIMEOUT_SECONDS:-1800}
+      VERIFIER_WORK_DIR: /var/lib/recoverabilitylab/verify
+      RESTORED_APP_PORT: ${RESTORED_APP_PORT:-8101}
+      RESTORED_APP_STARTUP_TIMEOUT_SECONDS: ${RESTORED_APP_STARTUP_TIMEOUT_SECONDS:-60}
+      # Research-only. Empty in a normal deployment. When set, packages under
+      # this repository prefix fail as a recovery-environment error, which is
+      # how the research dataset obtains a genuine ERROR outcome without
+      # stopping a container. Only research fixtures are written there.
+      RESEARCH_FAULT_PREFIX: ${VERIFIER_RESEARCH_FAULT_PREFIX:-}
+    volumes:
+      - verifier_work:/var/lib/recoverabilitylab/verify
+    depends_on:
+      recovery-postgres:
+        condition: service_healthy
+      recovery-seaweedfs:
+        condition: service_started
+      seaweedfs:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8002/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    # On both networks: rlab to read the backup repository and to be reached
+    # by the control plane, rlab-recovery to use the isolated environment.
+    # It still cannot reach the production database, which requires
+    # credentials it is not given.
+    networks: [rlab, rlab-recovery]
+
+
+  # --- Research environment (optional profile) --------------------------
+  # Nothing below starts unless `--profile research` is requested.
+
+  # A separate PostgreSQL instance holding nothing but disposable synthetic
+  # workloads. Separate because one research scenario deliberately damages
+  # the schema, and that must be impossible to do to the demonstration
+  # application's database.
+  research-postgres:
+    image: postgres:16.6-alpine
+    container_name: rlab-research-postgres
+    profiles: ["research"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${RESEARCH_POSTGRES_ADMIN_USER:-research_admin}
+      POSTGRES_PASSWORD: ${RESEARCH_POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_DB: ${RESEARCH_POSTGRES_DB:-researchdb}
+      RESEARCH_APP_PASSWORD: ${RESEARCH_POSTGRES_PASSWORD}
+    volumes:
+      - research_postgres_data:/var/lib/postgresql/data
+      - ./infra/research_postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    # No host port published. Only the research runner, the control plane
+    # and the research application instance need to reach it.
+    networks: [rlab]
+
+  # A second instance of the demonstration application, pointed at the
+  # research database and the research bucket. It exists so the research
+  # workload is a genuine protected application: the backup engine gets a
+  # real write-pause partner and a real health endpoint, and the capture
+  # path is identical to the one used for the demonstration workload.
+  research_app:
+    build:
+      context: ./demo_app
+      dockerfile: Dockerfile
+    container_name: rlab-research-app
+    profiles: ["research"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: research-postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${RESEARCH_POSTGRES_USER:-research_app}
+      POSTGRES_PASSWORD: ${RESEARCH_POSTGRES_PASSWORD}
+      POSTGRES_DB: ${RESEARCH_POSTGRES_DB:-researchdb}
+      S3_ENDPOINT_URL: http://seaweedfs:8333
+      S3_ACCESS_KEY: ${RESEARCH_S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${RESEARCH_S3_SECRET_KEY}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${RESEARCH_S3_BUCKET:-research-invoices}
+      LOG_LEVEL: ${RESEARCH_APP_LOG_LEVEL:-INFO}
+      # Never seeds. The research runner owns this workload entirely, and a
+      # startup seed would contaminate a scenario's generated state.
+      SEED_ON_STARTUP: "false"
+      INTERNAL_API_TOKEN: ${RESEARCH_INTERNAL_APP_TOKEN}
+    ports:
+      - "127.0.0.1:${RESEARCH_APP_HOST_PORT:-8003}:8001"
+    depends_on:
+      research-postgres:
+        condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks: [rlab]
+
+  # The dataset-generation runner. Holds no production credentials: it can
+  # reach the research database, the research bucket and the control plane
+  # API, and nothing else. Backups, fixtures and verifications are all
+  # requested over HTTP from the control plane, which holds those
+  # credentials and applies its own guards.
+  #
+  # Idles until a run is started explicitly:
+  #   docker compose --profile research run --rm research-runner \
+  #     python -m research.cli generate --config research/configs/smoke.json
+  research-runner:
+    build:
+      context: .
+      dockerfile: research/Dockerfile
+    container_name: rlab-research-runner
+    profiles: ["research"]
+    restart: "no"
+    environment:
+      LOG_LEVEL: ${RESEARCH_RUNNER_LOG_LEVEL:-INFO}
+      RESEARCH_MODE_ENABLED: ${RESEARCH_MODE_ENABLED:-false}
+      CONTROL_PLANE_BASE_URL: http://backend:8000
+      RESEARCH_INTERNAL_TOKEN: ${RESEARCH_INTERNAL_TOKEN}
+      # Disposable research workload: the only database and bucket this
+      # process has any credentials for.
+      RESEARCH_POSTGRES_HOST: research-postgres
+      RESEARCH_POSTGRES_PORT: 5432
+      RESEARCH_POSTGRES_DB: ${RESEARCH_POSTGRES_DB:-researchdb}
+      RESEARCH_POSTGRES_USER: ${RESEARCH_POSTGRES_USER:-research_app}
+      RESEARCH_POSTGRES_PASSWORD: ${RESEARCH_POSTGRES_PASSWORD}
+      RESEARCH_S3_ENDPOINT_URL: http://seaweedfs:8333
+      RESEARCH_S3_REGION: ${S3_REGION:-us-east-1}
+      RESEARCH_S3_ACCESS_KEY: ${RESEARCH_S3_ACCESS_KEY}
+      RESEARCH_S3_SECRET_KEY: ${RESEARCH_S3_SECRET_KEY}
+      RESEARCH_S3_BUCKET: ${RESEARCH_S3_BUCKET:-research-invoices}
+      RESEARCH_APPLICATION_ID: ${RESEARCH_APPLICATION_ID:-research-workload}
+      BACKUP_TIMEOUT_SECONDS: ${RESEARCH_BACKUP_TIMEOUT_SECONDS:-1800}
+      VERIFICATION_TIMEOUT_SECONDS: ${RESEARCH_VERIFICATION_TIMEOUT_SECONDS:-2400}
+    depends_on:
+      research-postgres:
+        condition: service_healthy
+      research_app:
+        condition: service_started
+      backend:
+        condition: service_started
+    # A generation run is long and storage-hungry; the limits keep it from
+    # starving the rest of the stack on a development machine.
+    deploy:
+      resources:
+        limits:
+          cpus: "${RESEARCH_RUNNER_CPUS:-1.5}"
+          memory: ${RESEARCH_RUNNER_MEMORY:-1g}
+    networks: [rlab]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+        VITE_DEMO_API_BASE_URL: ${VITE_DEMO_API_BASE_URL:-http://localhost:8001}
+    container_name: rlab-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-5173}:80"
+    depends_on:
+      backend:
+        condition: service_started
+      demo_app:
+        condition: service_started
+    networks: [rlab]
+
+networks:
+  rlab:
+    driver: bridge
+  # Reachable only by the recovery services and the verification worker.
+  rlab-recovery:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  seaweedfs_data:
+  control_plane_data:
+  backup_work:
+  # Separate volumes for the recovery environment: restored data never
+  # shares storage with company data.
+  recovery_postgres_data:
+  recovery_seaweedfs_data:
+  verifier_work:
+  # Research: a disposable synthetic workload database, and the exported
+  # datasets. Neither shares storage with company data.
+  research_postgres_data:
+  research_data:
+  # Trained model artifacts, kept across rebuilds.
+  ml_models:

@@ -1,0 +1,34 @@
+{
+  "dataset_version": "v1",
+  "seed": 42,
+  "model_name": "restore-failure-risk",
+  "selection_metric": "average_precision",
+  "include_policy_features": false,
+  "logistic_regression": {
+    "penalty": "l2",
+    "C": 1.0,
+    "class_weight": "balanced",
+    "max_iter": 2000,
+    "solver": "lbfgs"
+  },
+  "random_forest": {
+    "n_estimators": 300,
+    "max_depth": 8,
+    "min_samples_split": 4,
+    "min_samples_leaf": 2,
+    "max_features": "sqrt",
+    "class_weight": "balanced_subsample",
+    "n_jobs": 1
+  },
+  "calibration": {
+    "method": "SIGMOID",
+    "min_rows_for_isotonic": 200
+  },
+  "uncertainty": {
+    "enabled": true,
+    "ensemble_size": 7,
+    "group_bootstrap": true,
+    "normalisation_divisor": 0.5
+  },
+  "notes": "Default Phase 5 training configuration."
+}

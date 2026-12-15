@@ -1,0 +1,44 @@
+{
+  "config_version": 1,
+  "name": "phase7-default",
+  "status": "TEMPLATE. Set dataset.dataset_version and models.model_id after a real research dataset has been exported and a research model trained on it. Nothing in this file is a result.",
+  "dataset": {
+    "smoke_config": "research/configs/smoke.json",
+    "pilot_config": "research/configs/pilot.json",
+    "larger_dataset_policy": "Generate a larger dataset only after reading the pilot's quality report: class balance, workload-group count, scenario coverage, expected-versus-actual mismatches and storage use.",
+    "dataset_version": null,
+    "split_seed": 42,
+    "group_column": "workload_group_id",
+    "minimum_groups_for_grouped_analysis": 10,
+    "holdout_scenario_types": [],
+    "label_source": "executed verification outcomes only (PASSED=0, FAILED=1; ERROR and INTERRUPTED excluded)"
+  },
+  "models": {
+    "training_config": "app/ml/configs/default_training.json",
+    "seed": 42,
+    "candidates": ["LOGISTIC_REGRESSION", "RANDOM_FOREST"],
+    "baselines": ["MAJORITY_BASELINE", "RULE_BASELINE"],
+    "selection_metric": "average_precision (validation split)",
+    "calibration": "fitted on validation; grouped out-of-fold estimate reported; test split read once",
+    "model_id": null
+  },
+  "scheduling": {
+    "weights": {"risk": 1.0, "uncertainty": 0.5, "dependency": 0.25, "urgency": 0.25},
+    "weight_selection": "app.scheduling.cli tune on the validation split only; apply chosen weights, then evaluate once on test",
+    "strategies": ["RANDOM", "NEWEST_FIRST", "PERIODIC", "RULE_BASED", "RISK_ONLY", "UNCERTAINTY_AWARE"],
+    "ablations": ["RISK_ONLY", "ABLATION_RISK_UNCERTAINTY", "ABLATION_RISK_UNCERTAINTY_CONTEXT", "UNCERTAINTY_AWARE"],
+    "budget_fractions": [0.1, 0.2, 0.3, 0.5],
+    "random_repeats": 20,
+    "seed": 42,
+    "candidate_pool": "the whole held-out split, or grouped bootstrap replicates of whole workload groups",
+    "resampling": "GROUP_BOOTSTRAP",
+    "bootstrap_replicates": 200,
+    "feature_availability": "ONLINE_PARITY",
+    "maximum_deferral_hours": null,
+    "selection_method": "GREEDY"
+  },
+  "performance": {
+    "workload_profiles": ["SMALL", "MEDIUM", "LARGE"],
+    "scope_note": "Measurements describe this controlled single-host prototype, not enterprise production scalability."
+  }
+}
